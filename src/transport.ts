@@ -28,11 +28,27 @@ const RETRY_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
 /** Statuses that will fail the same way however often the batch is sent. */
 const FATAL_STATUSES = new Set([400, 401, 403, 404, 405, 409, 410, 415, 422]);
 
+/**
+ * Events this process dropped and has not yet told the API about. Sent as a header, which
+ * receivers that predate it ignore, so an older API never refuses the batch.
+ */
+export interface DropReport {
+  dropped: number;
+  invalid: number;
+}
+
+export const DROP_REPORT_HEADER = 'halvorai-producer-drops';
+
+export function formatDropReport(report: DropReport): string {
+  return `dropped=${report.dropped}, invalid=${report.invalid}`;
+}
+
 export async function postEvents(
   fetchImpl: typeof fetch,
   endpoint: string,
   apiKey: string,
   envelopes: SignedEnvelope[],
+  drops?: DropReport,
 ): Promise<DeliveryOutcome> {
   const url = `${endpoint.replace(/\/+$/, '')}/v1/events`;
   let response: Response;
@@ -43,6 +59,7 @@ export async function postEvents(
         authorization: `Bearer ${apiKey}`,
         'content-type': 'application/json',
         accept: 'application/json',
+        ...(drops === undefined ? {} : { [DROP_REPORT_HEADER]: formatDropReport(drops) }),
       },
       body: JSON.stringify({ events: envelopes }),
     });

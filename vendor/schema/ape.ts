@@ -25,7 +25,7 @@ export const SOURCE_ADAPTERS = [
   'custom',
 ] as const;
 
-export const APE_VERSIONS = ['0.1', '0.2'] as const;
+export const APE_VERSIONS = ['0.1', '0.2', '0.3'] as const;
 export type ApeVersion = (typeof APE_VERSIONS)[number];
 
 /** Payment event types. `agent.reported` (v0.2) is not a payment and is listed separately. */
@@ -395,6 +395,52 @@ export function v02FieldsUsed(event: Record<string, unknown>): string[] {
   return out;
 }
 
+/** RFC 7638 JWK thumbprint: base64url SHA-256 with no padding. */
+export const JWK_THUMBPRINT = /^[A-Za-z0-9_-]{43}$/;
+
+/**
+ * Fields a v0.3 event leaves out or marks unknown, each of which must be declared in
+ * `attribution_gaps`. An `agent.reported` event always has an instruction.
+ */
+export function v03GapsRequired(
+  event: Record<string, unknown>,
+): ('agent' | 'owner' | 'instruction')[] {
+  const obj = (v: unknown) =>
+    v !== null && typeof v === 'object' ? (v as Record<string, unknown>) : {};
+  const out: ('agent' | 'owner' | 'instruction')[] = [];
+  if (obj(event['agent'])['id'] === 'unattributed') out.push('agent');
+  if (obj(event['owner'])['type'] === 'unknown') out.push('owner');
+  if (event['type'] !== REPORT_EVENT_TYPE && event['instruction'] === undefined) {
+    out.push('instruction');
+  }
+  return out;
+}
+
+/** v0.3: missing attribution is declared, and the agent key thumbprint is RFC 7638. */
+function guardV03(event: Record<string, unknown>, ctx: IssueCtx): void {
+  const thumbprint = ((event['agent'] ?? {}) as { key_thumbprint?: unknown }).key_thumbprint;
+  if (typeof thumbprint === 'string' && !JWK_THUMBPRINT.test(thumbprint)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['agent', 'key_thumbprint'],
+      message: 'not an RFC 7638 JWK thumbprint',
+    });
+  }
+  const gaps = Array.isArray(event['attribution_gaps'])
+    ? (event['attribution_gaps'] as unknown[])
+    : [];
+  const declared = new Set(gaps.map((g) => (g as { field?: unknown })?.field));
+  for (const field of v03GapsRequired(event)) {
+    if (!declared.has(field)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['attribution_gaps'],
+        message: `${field} is missing and not declared in attribution_gaps`,
+      });
+    }
+  }
+}
+
 function guardVersion(event: Record<string, unknown>, ctx: IssueCtx): void {
   const owner = (event['owner'] ?? {}) as { type?: string; unknown_reason?: string };
   if (owner.unknown_reason !== undefined && owner.type !== 'unknown') {
@@ -408,6 +454,7 @@ function guardVersion(event: Record<string, unknown>, ctx: IssueCtx): void {
       message: 'normalised_hash and normalisation go together',
     });
   }
+  if (event['ape_version'] === '0.3') guardV03(event, ctx);
   if (event['ape_version'] !== '0.1') return;
   for (const path of v02FieldsUsed(event)) {
     ctx.addIssue({ code: 'custom', path: path.split('.'), message: 'v0.2 field in a 0.1 event' });

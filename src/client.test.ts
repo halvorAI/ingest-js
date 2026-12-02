@@ -132,6 +132,7 @@ describe('emit: building the event', () => {
       ...base,
       agent: { id: 'agt_1' },
       owner: { id: 'own_1', type: 'business' },
+      instruction: { id: 'ins_1', text: 'Buy one export' },
     });
     expect(id).toMatch(/^evt_[0-9A-Z]{26}$/);
     await client.flush();
@@ -455,6 +456,37 @@ describe('server responses', () => {
         (e, i, all) => all.findIndex((x) => x.event['id'] === e.event['id']) === i,
       ),
     ).toHaveLength(5);
+  });
+});
+
+describe('producer drop report', () => {
+  it('reports an event refused locally with the next batch, and only once', async () => {
+    const { client, srv } = makeClient();
+    client.emit({ type: 'payment.settled', payment } as never);
+    client.emit(base);
+    await client.flush();
+    expect(srv.sent[0]?.headers['halvorai-producer-drops']).toBe('dropped=0, invalid=1');
+    client.emit(base);
+    await client.flush();
+    expect(srv.sent[1]?.headers['halvorai-producer-drops']).toBeUndefined();
+  });
+
+  it('reports a batch dropped after delivery failed, once the API takes the next one', async () => {
+    const srv = server((sent, attempt) =>
+      attempt === 1 ? new Response('oops', { status: 503 }) : accepted(sent),
+    );
+    const client = trackClient(
+      new HalvorClient({ apiKey, sourceKey: privateJwk, fetch: srv.fetch, exitHook: false, retryDelaysMs: [] }),
+    );
+    client.emit(base);
+    await client.flush();
+    expect(client.stats().dropped).toBe(1);
+    client.emit(base);
+    await client.flush();
+    expect(srv.sent[1]?.headers['halvorai-producer-drops']).toBe('dropped=1, invalid=0');
+    client.emit(base);
+    await client.flush();
+    expect(srv.sent[2]?.headers['halvorai-producer-drops']).toBeUndefined();
   });
 });
 
@@ -883,8 +915,35 @@ describe('APE v0.2 (halvorAI/halvorai-app#99, #100, #109)', () => {
       ...base,
       agent: { id: 'agt_1' },
       owner: { id: 'own_real', type: 'person' },
+      instruction: { id: 'ins_1', text: 'Buy one export' },
     });
     expect(item?.event['ape_version']).toBe('0.1');
+    expect(item?.event['attribution_gaps']).toBeUndefined();
+  });
+
+  it('declares a missing instruction, owner or agent instead of staying silent (APE v0.3)', async () => {
+    const item = await sendOne({ ...base });
+    expect(item?.event['instruction']).toBeUndefined();
+    expect(item?.event['attribution_gaps']).toEqual([
+      { field: 'agent', reason: 'not_provided' },
+      { field: 'owner', reason: 'not_provided' },
+      { field: 'instruction', reason: 'not_provided' },
+    ]);
+    expect(item?.event['ape_version']).toBe('0.2');
+    // The same event meets the v0.3 rule as it stands.
+    expect(ApeEventSchema.safeParse({ ...item?.event, ape_version: '0.3' }).success).toBe(true);
+  });
+
+  it('keeps a gap the caller declared and adds only what is still missing', async () => {
+    const item = await sendOne({
+      ...base,
+      agent: { id: 'agt_1' },
+      owner: { id: 'own_1', type: 'person' },
+      attribution_gaps: [{ field: 'instruction', reason: 'not_visible_to_observer' }],
+    });
+    expect(item?.event['attribution_gaps']).toEqual([
+      { field: 'instruction', reason: 'not_visible_to_observer' },
+    ]);
   });
 
   it('passes v0.2 payment and top-level fields through', async () => {
@@ -901,7 +960,11 @@ describe('APE v0.2 (halvorAI/halvorai-app#99, #100, #109)', () => {
       ape_version: '0.2',
       source: { perspective: 'payer', adapter: 'custom' },
       delivery: { http_status: 200 },
-      attribution_gaps: [{ field: 'mandate', reason: 'not_provided' }],
+      // The caller's gap first, then the instruction it left out.
+      attribution_gaps: [
+        { field: 'mandate', reason: 'not_provided' },
+        { field: 'instruction', reason: 'not_provided' },
+      ],
     });
     expect(ApeEventSchema.safeParse(item?.event).success).toBe(true);
   });

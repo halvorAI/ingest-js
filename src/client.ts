@@ -3,6 +3,7 @@ import {
   evidenceSha256,
   normaliseInstructionText,
   v02FieldsUsed,
+  v03GapsRequired,
   newId,
   nowUtc,
   parseApiKey,
@@ -13,7 +14,7 @@ import { currentContext, type AgentContext } from './context.js';
 import { hashInstruction } from './hash.js';
 import { redactDeep, redactText, type RedactOptions } from './redact.js';
 import { createSpool, type SpoolLimits, type SpoolStore } from './spool.js';
-import { postEvents, type ServerError, type SignedEnvelope } from './transport.js';
+import { postEvents, type DropReport, type ServerError, type SignedEnvelope } from './transport.js';
 
 const SDK_NAME = `@halvorai/ingest@${__SDK_VERSION__}`;
 const DEFAULT_BATCH = 100;
@@ -177,6 +178,22 @@ function buildInstruction(raw: unknown): Record<string, unknown> | undefined {
  */
 const UNKNOWN_OWNER = { id: 'unattributed', type: 'unknown', unknown_reason: 'not_provided' };
 
+/**
+ * Silence about a missing instruction, owner or agent must not read as "no gaps" (APE v0.3). Each
+ * one the caller left out is declared `not_provided`, after any gaps the caller or an adapter
+ * declared themselves. The event then meets the v0.3 rule whatever version it is sent as.
+ */
+function declareMissingAttribution(event: Record<string, unknown>): void {
+  const given = Array.isArray(event['attribution_gaps'])
+    ? (event['attribution_gaps'] as { field?: unknown }[])
+    : [];
+  const declared = new Set(given.map((g) => g?.field));
+  const added = v03GapsRequired(event)
+    .filter((field) => !declared.has(field))
+    .map((field) => ({ field, reason: 'not_provided' }));
+  if (added.length > 0) event['attribution_gaps'] = [...given, ...added];
+}
+
 /** Top-level APE v0.2 fields an `emit()` input may carry as they are. */
 const V02_PASS_THROUGH = ['attribution_gaps', 'delivery', 'report'] as const;
 
@@ -220,6 +237,8 @@ export class HalvorClient {
   private exitHandler: (() => void) | null = null;
   private signalHandler: ((signal: NodeJS.Signals) => void) | null = null;
   /** When set, interval drains skip spool replay until this time (avoids retry storms). */
+  /** Drop counts the API has acknowledged, so each drop is reported once. */
+  private readonly dropsReported: DropReport = { dropped: 0, invalid: 0 };
   private spoolCooldownUntil = 0;
   private drainReplaySpool = true;
   private rerunDrain = false;
@@ -593,6 +612,7 @@ export class HalvorClient {
     for (const key of V02_PASS_THROUGH) {
       if (input[key] !== undefined) event[key] = input[key];
     }
+    declareMissingAttribution(event);
     // v0.1 unless the event uses a v0.2 field, so plain events stay readable by v0.1 receivers.
     event['ape_version'] = v02FieldsUsed(event).length > 0 ? '0.2' : '0.1';
     return event;
@@ -678,6 +698,17 @@ export class HalvorClient {
     return { pending: batch, reason: 'sink failed' };
   }
 
+  /**
+   * Drops not yet acknowledged by the API: events that failed delivery with no spool, and events
+   * refused locally as invalid. Sent with the next batch so a gap in the stream is visible to the
+   * receiver; `undefined` when there is nothing new.
+   */
+  private unreportedDrops(): DropReport | undefined {
+    const dropped = this.statsInternal.dropped - this.dropsReported.dropped;
+    const invalid = this.statsInternal.droppedInvalid - this.dropsReported.invalid;
+    return dropped > 0 || invalid > 0 ? { dropped, invalid } : undefined;
+  }
+
   private async deliverViaHttp(batch: ReadyItem[]): Promise<Delivery> {
     const endpoint = this.endpoint;
     const apiKey = this.apiKey;
@@ -685,14 +716,20 @@ export class HalvorClient {
     const delays = this.retryDelaysMs;
 
     for (let attempt = 0; attempt <= delays.length; attempt++) {
+      const drops = this.unreportedDrops();
       const outcome = await postEvents(
         this.fetchImpl,
         endpoint,
         apiKey,
         batch.map(({ event, sig }) => ({ event, sig })),
+        drops,
       );
 
       if (outcome.kind === 'ok') {
+        if (drops !== undefined) {
+          this.dropsReported.dropped += drops.dropped;
+          this.dropsReported.invalid += drops.invalid;
+        }
         this.applyResults(batch, outcome.results);
         return { pending: [] };
       }
