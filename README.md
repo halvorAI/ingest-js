@@ -154,6 +154,16 @@ With `spoolDir`, events that cannot be delivered during an outage are written to
 
 </details>
 
+## APE v0.3 fields
+
+Events go out as `0.1` or `0.2` by default, so APIs that predate v0.3 keep accepting them. Once yours accepts v0.3, pass `maxApeVersion: '0.3'`:
+
+```ts
+const halvor = new HalvorClient({ maxApeVersion: '0.3' });
+```
+
+Every event then goes out as `0.3` with its place in this process's stream (`source.stream_id`, `seq` and `prev_hash`, the hash of the previous event as signed), so a receiver can tell when one never arrived or was changed. The client also adds `payment.join_key` when the rail gives one (x402 nonce, card network transaction id, bank end-to-end id or checkout digest), so the payer's and the payee's records of a payment match. The Stripe adapter adds `payment.settled_at` and a card join key when `latest_charge` is expanded. Under `0.3` an `agent.key_thumbprint` must be an RFC 7638 thumbprint.
+
 ## Rails
 
 | Import | What it does |

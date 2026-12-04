@@ -68,7 +68,11 @@ describe('mapStripeEvent (fixtures from Stripe test-mode shapes)', () => {
     obj.metadata = { ...obj.metadata, halvor_owner_id: 'own_known' };
     delete obj.metadata['halvor_owner_type'];
     const noType = mapStripeEvent(base);
-    expect(noType?.owner).toEqual({ id: 'own_known', type: 'unknown', unknown_reason: 'not_provided' });
+    expect(noType?.owner).toEqual({
+      id: 'own_known',
+      type: 'unknown',
+      unknown_reason: 'not_provided',
+    });
 
     obj.metadata['halvor_owner_type'] = 'person';
     const withType = mapStripeEvent(base);
@@ -234,5 +238,29 @@ describe('halvor.stripe and stripeWebhookHandler', () => {
       amount: { value: '41200', unit: 'minor', currency: 'USD' },
     });
     await client.close({ timeoutMs: 100 });
+  });
+});
+
+describe('APE v0.3 fields from Stripe', () => {
+  it('takes settled_at and the card join key from an expanded latest_charge', () => {
+    const base = loadFixture('payment_intent.succeeded.json');
+    const obj = (base.data as { object: Record<string, unknown> }).object;
+    obj['latest_charge'] = {
+      id: 'ch_1',
+      created: 1764842400,
+      payment_method_details: { card: { network_transaction_id: '583012345678901' } },
+    };
+    const mapped = mapStripeEvent(base);
+    expect(mapped?.payment).toMatchObject({
+      settled_at: '2025-12-04T10:00:00.000Z',
+      settled_at_source: 'processor',
+      join_key: 'card:583012345678901',
+    });
+  });
+
+  it('adds nothing when latest_charge is only an id', () => {
+    const mapped = mapStripeEvent(loadFixture('payment_intent.succeeded.json'));
+    expect(mapped?.payment['settled_at']).toBeUndefined();
+    expect(mapped?.payment['join_key']).toBeUndefined();
   });
 });
