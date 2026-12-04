@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   ApeEventSchema,
+  canonicalize,
   generateApiKey,
   generateSourceKeyPair,
   verifyEvent,
@@ -476,7 +478,13 @@ describe('producer drop report', () => {
       attempt === 1 ? new Response('oops', { status: 503 }) : accepted(sent),
     );
     const client = trackClient(
-      new HalvorClient({ apiKey, sourceKey: privateJwk, fetch: srv.fetch, exitHook: false, retryDelaysMs: [] }),
+      new HalvorClient({
+        apiKey,
+        sourceKey: privateJwk,
+        fetch: srv.fetch,
+        exitHook: false,
+        retryDelaysMs: [],
+      }),
     );
     client.emit(base);
     await client.flush();
@@ -996,5 +1004,101 @@ describe('APE v0.2 (halvorAI/halvorai-app#99, #100, #109)', () => {
     expect(item?.event['payment']).toBeUndefined();
     expect(JSON.stringify(item?.event)).not.toContain('Done, paid once.');
     expect(await verifyEvent(item?.event ?? {}, item?.sig ?? '', publicJwk)).toBe(true);
+  });
+});
+
+describe('APE v0.3 optional fields', () => {
+  const sha = (event: Record<string, unknown>) =>
+    `sha256:${createHash('sha256').update(canonicalize(event), 'utf8').digest('hex')}`;
+  const x402Payment = {
+    payment_id: 'x402:eip155:8453:0xAB',
+    rail: 'x402' as const,
+    amount: {
+      value: '10000',
+      unit: 'atomic' as const,
+      asset: {
+        network: 'eip155:8453',
+        address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+        symbol: 'USDC',
+        decimals: 6,
+      },
+    },
+    status: 'settled' as const,
+    rail_ref: { network: 'eip155:8453', nonce: '0xAB' },
+  };
+
+  it('by default sends no v0.3 field, and leaves the shared agent alone', async () => {
+    const { client, srv, errors } = makeClient();
+    const agent = { id: 'agt_1', payment_addresses: [{ network: 'eip155:8453', address: '0x1' }] };
+    withAgentContext({ agent }, () => {
+      client.emit({
+        ...base,
+        payment: {
+          ...payment,
+          join_key: 'card:123',
+          settled_at: '2026-12-04T10:00:00.000Z',
+          settled_at_source: 'processor',
+        },
+        source: { stream_id: 'proc_12345678', seq: 1 },
+      });
+    });
+    await client.flush();
+    expect(errors).toEqual([]);
+    const event = allSent(srv)[0]?.event ?? {};
+    expect(event['ape_version']).toBe('0.2');
+    expect(event['agent']).toEqual({ id: 'agt_1' });
+    expect(event['payment']['join_key']).toBeUndefined();
+    expect(event['payment']['settled_at']).toBeUndefined();
+    expect(event['source']['seq']).toBeUndefined();
+    expect(agent.payment_addresses).toHaveLength(1);
+  });
+
+  it('at 0.3 chains the events of this process, each prev_hash the hash of the one before', async () => {
+    const { client, srv, errors } = makeClient({ maxApeVersion: '0.3' });
+    client.emit(base);
+    client.emit({ ...base, source: { stream_id: 'caller_stream', seq: 9 } });
+    client.emit(base);
+    await client.flush();
+    expect(errors).toEqual([]);
+    const sent = allSent(srv);
+    const events = sent.map((s) => s.event);
+    expect(events.map((e) => e['ape_version'])).toEqual(['0.3', '0.3', '0.3']);
+    expect(events.map((e) => e['source']['seq'])).toEqual([1, 2, 3]);
+    const streamId = events[0]?.['source']['stream_id'];
+    expect(streamId).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
+    expect(events.every((e) => e['source']['stream_id'] === streamId)).toBe(true);
+    expect(events[0]?.['source']['prev_hash']).toBeUndefined();
+    expect(events[1]?.['source']['prev_hash']).toBe(sha(events[0] ?? {}));
+    expect(events[2]?.['source']['prev_hash']).toBe(sha(events[1] ?? {}));
+    for (const s of sent) expect(await verifyEvent(s.event, s.sig, publicJwk)).toBe(true);
+  });
+
+  it('at 0.3 a refused event leaves no hole in the stream', async () => {
+    const { client, srv, errors } = makeClient({ maxApeVersion: '0.3' });
+    client.emit(base);
+    client.emit({ ...base, payment: { ...payment, amount: { value: 'not a number' } } });
+    client.emit(base);
+    await client.flush();
+    expect(errors.map((e) => e.code)).toEqual(['invalid_event']);
+    expect(allSent(srv).map((s) => s.event['source']['seq'])).toEqual([1, 2]);
+  });
+
+  it('at 0.3 derives the join key from the rail, and keeps one the caller gave', async () => {
+    const { client, srv, errors } = makeClient({ maxApeVersion: '0.3' });
+    client.emit({ ...base, payment: x402Payment });
+    client.emit({
+      ...base,
+      payment: { ...payment, checkout_digest: 'Xk3h2m8QpL0vN7rT4yW1zA6bC9dE5fG2hJ8kM3nP0qR' },
+    });
+    client.emit({ ...base, payment: { ...payment, join_key: 'card:MCC123' } });
+    client.emit(base);
+    await client.flush();
+    expect(errors).toEqual([]);
+    expect(allSent(srv).map((s) => s.event['payment']['join_key'])).toEqual([
+      'x402:eip155:8453:0xab',
+      'checkout:Xk3h2m8QpL0vN7rT4yW1zA6bC9dE5fG2hJ8kM3nP0qR',
+      'card:MCC123',
+      undefined,
+    ]);
   });
 });

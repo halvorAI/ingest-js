@@ -1,5 +1,8 @@
+import { createHash, randomBytes } from 'node:crypto';
 import {
   AnyApeEventSchema,
+  JOIN_KEY,
+  canonicalize,
   evidenceSha256,
   normaliseInstructionText,
   v02FieldsUsed,
@@ -79,6 +82,12 @@ export interface ClientOptions {
    * responding, or pass `halvor.flush()` to the platform's `waitUntil`/`after`.
    */
   exitHook?: boolean;
+  /**
+   * The highest APE version to send. `0.2` (the default) sends the lowest version that holds the
+   * event and drops the v0.3 fields, for receivers that do not know `0.3` yet. `0.3` sends every
+   * event as `0.3`, with a join key where the rail gives one and this process's stream position.
+   */
+  maxApeVersion?: '0.2' | '0.3';
   /**
    * Flush (up to 5 s) on SIGTERM and SIGINT, then re-raise the signal so the process still exits.
    * Opt in for long-running servers and containers. Default false.
@@ -194,6 +203,57 @@ function declareMissingAttribution(event: Record<string, unknown>): void {
   if (added.length > 0) event['attribution_gaps'] = [...given, ...added];
 }
 
+const STREAM_FIELDS = ['stream_id', 'seq', 'prev_hash'] as const;
+const V03_PAYMENT_FIELDS = ['join_key', 'settled_at', 'settled_at_source'] as const;
+
+function objectAt(
+  event: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> | undefined {
+  const v = event[key];
+  return v !== null && typeof v === 'object' && !Array.isArray(v)
+    ? (v as Record<string, unknown>)
+    : undefined;
+}
+
+/** Removes the APE v0.3 optional fields, for an event sent as `0.1` or `0.2`. */
+function stripV03Fields(event: Record<string, unknown>): void {
+  const source = objectAt(event, 'source');
+  for (const key of STREAM_FIELDS) if (source) Reflect.deleteProperty(source, key);
+  // The agent may be the shared context object, so it is copied, never changed.
+  const agent = objectAt(event, 'agent');
+  if (agent !== undefined && 'payment_addresses' in agent) {
+    const copy = { ...agent };
+    delete copy['payment_addresses'];
+    event['agent'] = copy;
+  }
+  const payment = objectAt(event, 'payment');
+  for (const key of V03_PAYMENT_FIELDS) if (payment) Reflect.deleteProperty(payment, key);
+}
+
+/**
+ * `payment.join_key` from what the rail gave (APE v0.3, `specs/02-ape-schema.md` §6.2.1), so the
+ * payer's and the payee's record of one payment carry the same value. Undefined when the rail gave
+ * nothing both sides would see.
+ */
+export function deriveJoinKey(payment: Record<string, unknown>): string | undefined {
+  const ref = objectAt(payment, 'rail_ref') ?? {};
+  const str = (v: unknown) => (typeof v === 'string' && v.length > 0 ? v : undefined);
+  let key: string | undefined;
+  const network = str(ref['network']);
+  const nonce = str(ref['nonce']);
+  if (payment['rail'] === 'x402' && network !== undefined && nonce !== undefined) {
+    key = `x402:${network}:${nonce.toLowerCase()}`;
+  } else if (payment['rail'] === 'card' && str(ref['network_transaction_id']) !== undefined) {
+    key = `card:${str(ref['network_transaction_id'])}`;
+  } else if (payment['rail'] === 'bank_transfer' && str(ref['end_to_end_id']) !== undefined) {
+    key = `bank:${str(ref['end_to_end_id'])}`;
+  } else if (str(payment['checkout_digest']) !== undefined) {
+    key = `checkout:${str(payment['checkout_digest'])}`;
+  }
+  return key !== undefined && JOIN_KEY.test(key) ? key : undefined;
+}
+
 /** Top-level APE v0.2 fields an `emit()` input may carry as they are. */
 const V02_PASS_THROUGH = ['attribution_gaps', 'delivery', 'report'] as const;
 
@@ -210,6 +270,11 @@ export class HalvorClient {
   private readonly batchSize: number;
   private readonly retryDelaysMs: number[];
   private readonly spool: SpoolStore | undefined;
+  private readonly maxApeVersion: '0.2' | '0.3';
+  /** This process's APE v0.3 stream: a new client starts a new one, so a restart is not a gap. */
+  private readonly streamId = randomBytes(12).toString('base64url');
+  private streamSeq = 0;
+  private streamPrevHash: string | undefined;
 
   private readonly statsInternal: ClientStats = {
     emitted: 0,
@@ -252,6 +317,7 @@ export class HalvorClient {
     this.sink = options.sink;
     this.onError = options.onError;
     this.redact = options.redact ?? {};
+    this.maxApeVersion = options.maxApeVersion ?? '0.2';
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.batchSize = options.batchSize ?? DEFAULT_BATCH;
     this.retryDelaysMs = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS;
@@ -261,7 +327,9 @@ export class HalvorClient {
     this.spool = options.spoolDir ? createSpool(options.spoolDir, spoolLimits) : undefined;
 
     if (!parsed) {
-      this.disable('source key is missing or is not a private Ed25519 JWK (kty OKP, crv Ed25519) with a kid');
+      this.disable(
+        'source key is missing or is not a private Ed25519 JWK (kty OKP, crv Ed25519) with a kid',
+      );
       this.sourceJwk = undefined;
       this.sourceId = undefined;
     } else {
@@ -548,6 +616,8 @@ export class HalvorClient {
     try {
       const event = this.buildEvent(pending);
       this.redactEvent(event);
+      const chained = this.maxApeVersion === '0.3';
+      if (chained) this.placeInStream(event);
       const parsed = AnyApeEventSchema.safeParse(event);
       if (!parsed.success) {
         this.statsInternal.droppedInvalid++;
@@ -561,6 +631,12 @@ export class HalvorClient {
       }
       const key = this.sourceJwk;
       if (!key) return null;
+      // The stream moves on only for an event that will be signed, so a refused one leaves no hole.
+      if (chained) {
+        this.streamSeq += 1;
+        const digest = createHash('sha256').update(canonicalize(parsed.data), 'utf8').digest('hex');
+        this.streamPrevHash = `sha256:${digest}`;
+      }
       const sig = await signEvent(parsed.data, key);
       return { id: pending.id, event: parsed.data as unknown as Record<string, unknown>, sig };
     } catch (err) {
@@ -613,9 +689,29 @@ export class HalvorClient {
       if (input[key] !== undefined) event[key] = input[key];
     }
     declareMissingAttribution(event);
+    if (this.maxApeVersion === '0.3') {
+      const payment = objectAt(event, 'payment');
+      if (payment !== undefined && payment['join_key'] === undefined) {
+        const joinKey = deriveJoinKey(payment);
+        if (joinKey !== undefined) payment['join_key'] = joinKey;
+      }
+      event['ape_version'] = '0.3';
+      return event;
+    }
+    stripV03Fields(event);
     // v0.1 unless the event uses a v0.2 field, so plain events stay readable by v0.1 receivers.
     event['ape_version'] = v02FieldsUsed(event).length > 0 ? '0.2' : '0.1';
     return event;
+  }
+
+  /** The next position in this process's stream; the client owns it, so a caller's is replaced. */
+  private placeInStream(event: Record<string, unknown>): void {
+    const source = objectAt(event, 'source');
+    if (source === undefined) return;
+    for (const key of STREAM_FIELDS) Reflect.deleteProperty(source, key);
+    source['stream_id'] = this.streamId;
+    source['seq'] = this.streamSeq + 1;
+    if (this.streamPrevHash !== undefined) source['prev_hash'] = this.streamPrevHash;
   }
 
   private redactEvent(event: Record<string, unknown>): void {
@@ -770,7 +866,11 @@ export class HalvorClient {
   }
 
   /** Counts a batch the API will never accept as dropped, once, and keeps a copy in `dead/`. */
-  private async dropFatal(batch: ReadyItem[], code: SdkErrorCode, error: ServerError): Promise<void> {
+  private async dropFatal(
+    batch: ReadyItem[],
+    code: SdkErrorCode,
+    error: ServerError,
+  ): Promise<void> {
     this.statsInternal.dropped += batch.length;
     const report: SdkError = { code, message: error.message };
     if (error.code !== undefined) report.serverCode = error.code;
@@ -854,7 +954,10 @@ export class HalvorClient {
     try {
       names = await spool.files();
     } catch (err) {
-      this.report({ code: 'spool', message: err instanceof Error ? err.message : 'spool read failed' });
+      this.report({
+        code: 'spool',
+        message: err instanceof Error ? err.message : 'spool read failed',
+      });
       return;
     }
     for (const file of names) {

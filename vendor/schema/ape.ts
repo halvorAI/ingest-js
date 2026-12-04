@@ -65,6 +65,13 @@ export const SourceSchema = z.strictObject({
   sdk: z.string().max(64),
   adapter: z.enum(SOURCE_ADAPTERS),
   perspective: z.enum(['payer', 'payee', 'facilitator', 'network']).optional(),
+  // v0.3 (§6.2.1): a self-hosted stream is a chain of seq and prev_hash per process.
+  stream_id: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{8,64}$/)
+    .optional(),
+  seq: z.number().int().min(1).optional(),
+  prev_hash: sha256Digest.optional(),
 });
 
 export const AgentSchema = z.strictObject({
@@ -80,6 +87,11 @@ export const AgentSchema = z.strictObject({
       assurance: z.string().max(64).optional(),
       verified_at: dateTime.optional(),
     })
+    .optional(),
+  // v0.3 (§6.2.1): the wallets the agent pays from.
+  payment_addresses: z
+    .array(z.strictObject({ network: caip2, address: z.string().min(1).max(128) }))
+    .max(8)
     .optional(),
 });
 
@@ -132,8 +144,14 @@ const PAYMENT_STATUSES = ['requested', 'authorized', 'settled', 'failed', 'refun
 
 const FEE_KINDS = ['bridge', 'network', 'slippage', 'platform', 'fx', 'other'] as const;
 
+/** v0.3 (§6.2.1): one value on both sides of a payment, derived from the rail. */
+export const JOIN_KEY = /^[a-z0-9]+:[!-~]{1,250}$/;
+
 const paymentBase = {
   payment_id: z.string().max(256),
+  join_key: z.string().regex(JOIN_KEY).optional(),
+  settled_at: dateTime.optional(),
+  settled_at_source: z.enum(['block', 'network', 'processor']).optional(),
   amount: AmountSchema,
   payer_amount: AmountSchema.optional(),
   fees: z
@@ -441,7 +459,50 @@ function guardV03(event: Record<string, unknown>, ctx: IssueCtx): void {
   }
 }
 
+/** Paths of the v0.3 optional fields in an event (§6.2.1), so a `0.1` or `0.2` event using one is refused. */
+export function v03FieldsUsed(event: Record<string, unknown>): string[] {
+  const obj = (v: unknown) =>
+    v !== null && typeof v === 'object' ? (v as Record<string, unknown>) : {};
+  const out: string[] = [];
+  for (const key of ['stream_id', 'seq', 'prev_hash']) {
+    if (key in obj(event['source'])) out.push(`source.${key}`);
+  }
+  if ('payment_addresses' in obj(event['agent'])) out.push('agent.payment_addresses');
+  for (const key of ['join_key', 'settled_at', 'settled_at_source']) {
+    if (key in obj(event['payment'])) out.push(`payment.${key}`);
+  }
+  return out;
+}
+
+/** Cross-field rules of the v0.3 optional fields, which JSON Schema states with dependentRequired. */
+function guardV03Fields(event: Record<string, unknown>, ctx: IssueCtx): void {
+  const source = (event['source'] ?? {}) as { stream_id?: unknown; seq?: unknown; prev_hash?: unknown };
+  const issue = (path: string[], message: string) => ctx.addIssue({ code: 'custom', path, message });
+  if ((source.seq === undefined) !== (source.stream_id === undefined)) {
+    issue(['source', 'seq'], 'seq and stream_id go together');
+  }
+  if (source.prev_hash !== undefined && source.seq === undefined) {
+    issue(['source', 'prev_hash'], 'prev_hash needs seq');
+  }
+  if (typeof source.seq === 'number' && source.seq >= 2 && source.prev_hash === undefined) {
+    issue(['source', 'prev_hash'], 'required when seq is 2 or more');
+  }
+  if (source.seq === 1 && source.prev_hash !== undefined) {
+    issue(['source', 'prev_hash'], 'the first event of a stream has no prev_hash');
+  }
+  const payment = (event['payment'] ?? {}) as { settled_at?: unknown; settled_at_source?: unknown };
+  if ((payment.settled_at === undefined) !== (payment.settled_at_source === undefined)) {
+    issue(['payment', 'settled_at_source'], 'settled_at and settled_at_source go together');
+  }
+}
+
 function guardVersion(event: Record<string, unknown>, ctx: IssueCtx): void {
+  guardV03Fields(event, ctx);
+  if (event['ape_version'] === '0.1' || event['ape_version'] === '0.2') {
+    for (const path of v03FieldsUsed(event)) {
+      ctx.addIssue({ code: 'custom', path: path.split('.'), message: 'v0.3 field in a 0.1 or 0.2 event' });
+    }
+  }
   const owner = (event['owner'] ?? {}) as { type?: string; unknown_reason?: string };
   if (owner.unknown_reason !== undefined && owner.type !== 'unknown') {
     ctx.addIssue({ code: 'custom', path: ['owner', 'unknown_reason'], message: 'only with type unknown' });

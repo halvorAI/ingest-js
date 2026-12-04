@@ -152,6 +152,25 @@ function sharedPaymentToken(obj: Record<string, unknown>): string | undefined {
   );
 }
 
+/**
+ * APE v0.3 fields from an expanded `latest_charge`: when Stripe recorded the charge, and the card
+ * network's transaction id as the join key. The client sends them only at `maxApeVersion: '0.3'`.
+ */
+function settlementOf(charge: unknown): Record<string, unknown> {
+  if (!isRecord(charge)) return {};
+  const out: Record<string, unknown> = {};
+  const created = asNumber(charge['created']);
+  if (created !== undefined) {
+    out['settled_at'] = new Date(created * 1000).toISOString();
+    out['settled_at_source'] = 'processor';
+  }
+  const details = charge['payment_method_details'];
+  const card = isRecord(details) ? details['card'] : undefined;
+  const ntid = isRecord(card) ? asString(card['network_transaction_id']) : undefined;
+  if (ntid !== undefined) out['join_key'] = `card:${ntid}`;
+  return out;
+}
+
 function mapPaymentIntent(
   event: StripeEventLike,
   obj: Record<string, unknown>,
@@ -185,6 +204,7 @@ function mapPaymentIntent(
   if (account !== undefined) {
     (payment['rail_ref'] as Record<string, unknown>)['account'] = account;
   }
+  if (status === 'settled') Object.assign(payment, settlementOf(obj['latest_charge']));
 
   const mapped: MappedStripeEvent = {
     type,
