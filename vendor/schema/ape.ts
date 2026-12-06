@@ -147,6 +147,19 @@ const FEE_KINDS = ['bridge', 'network', 'slippage', 'platform', 'fx', 'other'] a
 /** v0.3 (§6.2.1): one value on both sides of a payment, derived from the rail. */
 export const JOIN_KEY = /^[a-z0-9]+:[!-~]{1,250}$/;
 
+/**
+ * v0.3 (§6.2.1): the `join_key` prefixes each rail may use. `checkout:` (AP2 and Verifiable Intent)
+ * fits any rail; the others name an id the rail itself issues, so they fit only that rail.
+ */
+export const JOIN_KEY_PREFIXES: Readonly<Record<string, readonly string[]>> = {
+  x402: ['x402', 'checkout'],
+  card: ['card', 'checkout'],
+  stripe: ['card', 'checkout'],
+  bank_transfer: ['bank', 'checkout'],
+  stablecoin: ['checkout'],
+  mpp: ['checkout'],
+};
+
 const paymentBase = {
   payment_id: z.string().max(256),
   join_key: z.string().regex(JOIN_KEY).optional(),
@@ -490,7 +503,19 @@ function guardV03Fields(event: Record<string, unknown>, ctx: IssueCtx): void {
   if (source.seq === 1 && source.prev_hash !== undefined) {
     issue(['source', 'prev_hash'], 'the first event of a stream has no prev_hash');
   }
-  const payment = (event['payment'] ?? {}) as { settled_at?: unknown; settled_at_source?: unknown };
+  const payment = (event['payment'] ?? {}) as {
+    settled_at?: unknown;
+    settled_at_source?: unknown;
+    join_key?: unknown;
+    rail?: unknown;
+  };
+  if (typeof payment.join_key === 'string' && typeof payment.rail === 'string') {
+    const prefix = payment.join_key.split(':', 1)[0] ?? '';
+    const allowed = JOIN_KEY_PREFIXES[payment.rail];
+    if (allowed !== undefined && !allowed.includes(prefix)) {
+      issue(['payment', 'join_key'], `a ${payment.rail} payment's join_key starts with ${allowed.join(': or ')}:`);
+    }
+  }
   if ((payment.settled_at === undefined) !== (payment.settled_at_source === undefined)) {
     issue(['payment', 'settled_at_source'], 'settled_at and settled_at_source go together');
   }

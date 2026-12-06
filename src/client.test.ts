@@ -1101,4 +1101,13 @@ describe('APE v0.3 optional fields', () => {
       undefined,
     ]);
   });
+
+  it('at 0.3 refuses a join key whose prefix does not suit the rail', async () => {
+    const { client, srv, errors } = makeClient({ maxApeVersion: '0.3' });
+    client.emit({ ...base, payment: { ...payment, join_key: 'x402:eip155:8453:0xab' } });
+    client.emit({ ...base, payment: { ...x402Payment, join_key: 'card:MCC123' } });
+    await client.flush();
+    expect(errors.map((e) => e.code)).toEqual(['invalid_event', 'invalid_event']);
+    expect(allSent(srv)).toEqual([]);
+  });
 });
