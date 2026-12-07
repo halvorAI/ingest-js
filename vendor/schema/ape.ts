@@ -25,7 +25,7 @@ export const SOURCE_ADAPTERS = [
   'custom',
 ] as const;
 
-export const APE_VERSIONS = ['0.1', '0.2'] as const;
+export const APE_VERSIONS = ['0.1', '0.2', '0.3'] as const;
 export type ApeVersion = (typeof APE_VERSIONS)[number];
 
 /** Payment event types. `agent.reported` (v0.2) is not a payment and is listed separately. */
@@ -65,6 +65,13 @@ export const SourceSchema = z.strictObject({
   sdk: z.string().max(64),
   adapter: z.enum(SOURCE_ADAPTERS),
   perspective: z.enum(['payer', 'payee', 'facilitator', 'network']).optional(),
+  // v0.3 (§6.2.1): a self-hosted stream is a chain of seq and prev_hash per process.
+  stream_id: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{8,64}$/)
+    .optional(),
+  seq: z.number().int().min(1).optional(),
+  prev_hash: sha256Digest.optional(),
 });
 
 export const AgentSchema = z.strictObject({
@@ -80,6 +87,11 @@ export const AgentSchema = z.strictObject({
       assurance: z.string().max(64).optional(),
       verified_at: dateTime.optional(),
     })
+    .optional(),
+  // v0.3 (§6.2.1): the wallets the agent pays from.
+  payment_addresses: z
+    .array(z.strictObject({ network: caip2, address: z.string().min(1).max(128) }))
+    .max(8)
     .optional(),
 });
 
@@ -132,8 +144,27 @@ const PAYMENT_STATUSES = ['requested', 'authorized', 'settled', 'failed', 'refun
 
 const FEE_KINDS = ['bridge', 'network', 'slippage', 'platform', 'fx', 'other'] as const;
 
+/** v0.3 (§6.2.1): one value on both sides of a payment, derived from the rail. */
+export const JOIN_KEY = /^[a-z0-9]+:[!-~]{1,250}$/;
+
+/**
+ * v0.3 (§6.2.1): the `join_key` prefixes each rail may use. `checkout:` (AP2 and Verifiable Intent)
+ * fits any rail; the others name an id the rail itself issues, so they fit only that rail.
+ */
+export const JOIN_KEY_PREFIXES: Readonly<Record<string, readonly string[]>> = {
+  x402: ['x402', 'checkout'],
+  card: ['card', 'checkout'],
+  stripe: ['card', 'checkout'],
+  bank_transfer: ['bank', 'checkout'],
+  stablecoin: ['checkout'],
+  mpp: ['checkout'],
+};
+
 const paymentBase = {
   payment_id: z.string().max(256),
+  join_key: z.string().regex(JOIN_KEY).optional(),
+  settled_at: dateTime.optional(),
+  settled_at_source: z.enum(['block', 'network', 'processor']).optional(),
   amount: AmountSchema,
   payer_amount: AmountSchema.optional(),
   fees: z
@@ -395,7 +426,108 @@ export function v02FieldsUsed(event: Record<string, unknown>): string[] {
   return out;
 }
 
+/** RFC 7638 JWK thumbprint: base64url SHA-256 with no padding. */
+export const JWK_THUMBPRINT = /^[A-Za-z0-9_-]{43}$/;
+
+/**
+ * Fields a v0.3 event leaves out or marks unknown, each of which must be declared in
+ * `attribution_gaps`. An `agent.reported` event always has an instruction.
+ */
+export function v03GapsRequired(
+  event: Record<string, unknown>,
+): ('agent' | 'owner' | 'instruction')[] {
+  const obj = (v: unknown) =>
+    v !== null && typeof v === 'object' ? (v as Record<string, unknown>) : {};
+  const out: ('agent' | 'owner' | 'instruction')[] = [];
+  if (obj(event['agent'])['id'] === 'unattributed') out.push('agent');
+  if (obj(event['owner'])['type'] === 'unknown') out.push('owner');
+  if (event['type'] !== REPORT_EVENT_TYPE && event['instruction'] === undefined) {
+    out.push('instruction');
+  }
+  return out;
+}
+
+/** v0.3: missing attribution is declared, and the agent key thumbprint is RFC 7638. */
+function guardV03(event: Record<string, unknown>, ctx: IssueCtx): void {
+  const thumbprint = ((event['agent'] ?? {}) as { key_thumbprint?: unknown }).key_thumbprint;
+  if (typeof thumbprint === 'string' && !JWK_THUMBPRINT.test(thumbprint)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['agent', 'key_thumbprint'],
+      message: 'not an RFC 7638 JWK thumbprint',
+    });
+  }
+  const gaps = Array.isArray(event['attribution_gaps'])
+    ? (event['attribution_gaps'] as unknown[])
+    : [];
+  const declared = new Set(gaps.map((g) => (g as { field?: unknown })?.field));
+  for (const field of v03GapsRequired(event)) {
+    if (!declared.has(field)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['attribution_gaps'],
+        message: `${field} is missing and not declared in attribution_gaps`,
+      });
+    }
+  }
+}
+
+/** Paths of the v0.3 optional fields in an event (§6.2.1), so a `0.1` or `0.2` event using one is refused. */
+export function v03FieldsUsed(event: Record<string, unknown>): string[] {
+  const obj = (v: unknown) =>
+    v !== null && typeof v === 'object' ? (v as Record<string, unknown>) : {};
+  const out: string[] = [];
+  for (const key of ['stream_id', 'seq', 'prev_hash']) {
+    if (key in obj(event['source'])) out.push(`source.${key}`);
+  }
+  if ('payment_addresses' in obj(event['agent'])) out.push('agent.payment_addresses');
+  for (const key of ['join_key', 'settled_at', 'settled_at_source']) {
+    if (key in obj(event['payment'])) out.push(`payment.${key}`);
+  }
+  return out;
+}
+
+/** Cross-field rules of the v0.3 optional fields, which JSON Schema states with dependentRequired. */
+function guardV03Fields(event: Record<string, unknown>, ctx: IssueCtx): void {
+  const source = (event['source'] ?? {}) as { stream_id?: unknown; seq?: unknown; prev_hash?: unknown };
+  const issue = (path: string[], message: string) => ctx.addIssue({ code: 'custom', path, message });
+  if ((source.seq === undefined) !== (source.stream_id === undefined)) {
+    issue(['source', 'seq'], 'seq and stream_id go together');
+  }
+  if (source.prev_hash !== undefined && source.seq === undefined) {
+    issue(['source', 'prev_hash'], 'prev_hash needs seq');
+  }
+  if (typeof source.seq === 'number' && source.seq >= 2 && source.prev_hash === undefined) {
+    issue(['source', 'prev_hash'], 'required when seq is 2 or more');
+  }
+  if (source.seq === 1 && source.prev_hash !== undefined) {
+    issue(['source', 'prev_hash'], 'the first event of a stream has no prev_hash');
+  }
+  const payment = (event['payment'] ?? {}) as {
+    settled_at?: unknown;
+    settled_at_source?: unknown;
+    join_key?: unknown;
+    rail?: unknown;
+  };
+  if (typeof payment.join_key === 'string' && typeof payment.rail === 'string') {
+    const prefix = payment.join_key.split(':', 1)[0] ?? '';
+    const allowed = JOIN_KEY_PREFIXES[payment.rail];
+    if (allowed !== undefined && !allowed.includes(prefix)) {
+      issue(['payment', 'join_key'], `a ${payment.rail} payment's join_key starts with ${allowed.join(': or ')}:`);
+    }
+  }
+  if ((payment.settled_at === undefined) !== (payment.settled_at_source === undefined)) {
+    issue(['payment', 'settled_at_source'], 'settled_at and settled_at_source go together');
+  }
+}
+
 function guardVersion(event: Record<string, unknown>, ctx: IssueCtx): void {
+  guardV03Fields(event, ctx);
+  if (event['ape_version'] === '0.1' || event['ape_version'] === '0.2') {
+    for (const path of v03FieldsUsed(event)) {
+      ctx.addIssue({ code: 'custom', path: path.split('.'), message: 'v0.3 field in a 0.1 or 0.2 event' });
+    }
+  }
   const owner = (event['owner'] ?? {}) as { type?: string; unknown_reason?: string };
   if (owner.unknown_reason !== undefined && owner.type !== 'unknown') {
     ctx.addIssue({ code: 'custom', path: ['owner', 'unknown_reason'], message: 'only with type unknown' });
@@ -408,6 +540,7 @@ function guardVersion(event: Record<string, unknown>, ctx: IssueCtx): void {
       message: 'normalised_hash and normalisation go together',
     });
   }
+  if (event['ape_version'] === '0.3') guardV03(event, ctx);
   if (event['ape_version'] !== '0.1') return;
   for (const path of v02FieldsUsed(event)) {
     ctx.addIssue({ code: 'custom', path: path.split('.'), message: 'v0.2 field in a 0.1 event' });

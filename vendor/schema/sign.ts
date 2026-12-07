@@ -5,7 +5,7 @@ import { canonicalize } from './canonical.js';
 
 /** Header values fixed by `specs/02-ape-schema.md` §2. */
 const HEADER_TYP = 'ape+jws';
-const APE_VERSIONS: readonly string[] = ['0.1', '0.2'];
+const APE_VERSIONS: readonly string[] = ['0.1', '0.2', '0.3'];
 
 /** The event's `ape_version` (the header `ape` must match it), defaulting to 0.1. */
 function apeVersionOf(event: object): string {
