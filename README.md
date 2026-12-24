@@ -88,7 +88,7 @@ await withAgentContext(
 await halvor.flush();
 ```
 
-It prints one signed envelope, which opens:
+This is [`examples/offline-quickstart`](examples/offline-quickstart/), which CI runs on every pull request. It prints one signed envelope, which opens:
 
 ```text
 [
@@ -228,6 +228,8 @@ npm run typecheck
 npm test        # unit tests, including the cross-language signing vector
 npm run build
 npm run smoke   # packs the tarball, installs it in an empty project, emits one event, runs the CLI
+npm run example # runs examples/offline-quickstart against the build and checks its signature
+npm run sync-conformance   # refreshes the ape-schema test fixtures; add -- --check to only compare
 ```
 
 `vendor/` holds the parts of the HalvorAI schema core the SDK uses (event model, canonical JSON, signing). They are bundled into `dist/` at build time, so the package has no internal dependencies.
