@@ -75,6 +75,8 @@
     "build": "tsup",
     "typecheck": "tsc -p .",
     "smoke": "node scripts/smoke.mjs",
+    "example": "node scripts/check-example.mjs",
+    "sync-conformance": "node scripts/sync-conformance.mjs",
     "prepublishOnly": "npm run typecheck && npm test && npm run smoke",
     "test": "vitest run"
   },

@@ -1,7 +1,8 @@
 /**
  * ape-schema conformance data: the same verdicts and bytes as every other APE implementation.
  * The files in test/fixtures/conformance are copied from
- * https://github.com/halvorAI/ape-schema/tree/main/conformance. Refresh them when the schema changes.
+ * https://github.com/halvorAI/ape-schema/tree/main/conformance. Refresh them with
+ * `npm run sync-conformance`; a weekly workflow fails when they differ.
  */
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';

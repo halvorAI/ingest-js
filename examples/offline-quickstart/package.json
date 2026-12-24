@@ -1,0 +1,16 @@
+{
+  "name": "offline-quickstart",
+  "private": true,
+  "type": "module",
+  "description": "Sign one agent payment event offline. No network, account or API key.",
+  "scripts": {
+    "start": "node index.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@halvorai/ingest": "file:../..",
+    "jose": "^6.2.12"
+  }
+}
